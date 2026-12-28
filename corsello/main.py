@@ -139,7 +139,8 @@ class Corsello:
         self.zona = leggi_zona(OPZIONI["zona"])
         self.vede = Rilevatore(MODELLO, OPZIONI["soglia"])
         self.mqtt, self.casa, self.flusso = Mqtt(), Casa(), Flusso(OPZIONI["flusso"])
-        self.guasto, self.auto_ferme = False, []
+        # finche la diretta non e stata aperta davvero almeno una volta non e operativo
+        self.guasto, self.auto_ferme = True, []
         self.armato_da = None
         for k in ("persona", "auto"):
             self.mqtt.stato(k, "OFF")

@@ -1,5 +1,5 @@
 name: Corsello
-version: "0.1.0"
+version: "0.1.1"
 slug: corsello
 description: Riconosce persone e auto nel corsello guardando la diretta solo quando c'e' movimento
 arch:
@@ -7,6 +7,7 @@ arch:
 startup: application
 boot: auto
 init: false
+host_network: true
 homeassistant_api: true
 hassio_api: true
 services:
@@ -15,7 +16,7 @@ map:
   - type: media
     read_only: false
 options:
-  flusso: "rtsp://a889bffc-go2rtc:8554/garage_av"
+  flusso: "rtsp://127.0.0.1:8554/garage_av"
   sensore_movimento: binary_sensor.garage_videocamera
   stato_allarme: input_select.allarme_casa
   sempre_aperta_con: ["Notte", "Fuori casa"]
