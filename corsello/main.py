@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -136,6 +137,7 @@ class Corsello:
             d.mkdir(parents=True, exist_ok=True)
         for f in TMP.iterdir():
             f.unlink()
+        self._cancella_vecchi(OPZIONI.get("cancella_prima_di", ""))
         self.zona = leggi_zona(OPZIONI["zona"])
         self.vede = Rilevatore(MODELLO, OPZIONI["soglia"])
         self.mqtt, self.casa, self.flusso = Mqtt(), Casa(), Flusso(OPZIONI["flusso"])
@@ -145,6 +147,19 @@ class Corsello:
         for k in ("persona", "auto"):
             self.mqtt.stato(k, "OFF")
         threading.Thread(target=self._sorveglia, daemon=True, name="sorveglia").start()
+
+    @staticmethod
+    def _cancella_vecchi(limite):
+        """Una tantum: toglie i video del corsello piu' vecchi della data indicata (AAAA-MM-GG_HH-MM-SS)."""
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", limite or ""):
+            return
+        n = 0
+        for f in VIDEO.glob("*.mp4"):     # solo questa cartella, non le sottocartelle
+            data = re.fullmatch(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)\.mp4", f.name)
+            if (data and data[1] < limite) or re.fullmatch(r"prova\d*\.mp4", f.name):
+                f.unlink()
+                n += 1
+        log.info("cancellati %d video precedenti a %s", n, limite)
 
     @property
     def armato(self):

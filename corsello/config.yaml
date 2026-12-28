@@ -1,5 +1,5 @@
 name: Corsello
-version: "0.1.1"
+version: "0.1.2"
 slug: corsello
 description: Riconosce persone e auto nel corsello guardando la diretta solo quando c'e' movimento
 arch:
@@ -30,4 +30,5 @@ schema:
   sempre_aperta_con: ["str"]
   soglia: float(0.1,0.95)
   ore_scarti: int(0,168)
+  cancella_prima_di: str?
   zona: str
