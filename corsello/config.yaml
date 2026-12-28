@@ -1,5 +1,5 @@
 name: Corsello
-version: "0.1.2"
+version: "0.2.0"
 slug: corsello
 description: Riconosce persone e auto nel corsello guardando la diretta solo quando c'e' movimento
 arch:
@@ -20,6 +20,9 @@ options:
   sensore_movimento: binary_sensor.garage_videocamera
   stato_allarme: input_select.allarme_casa
   sempre_aperta_con: ["Notte", "Fuori casa"]
+  garage:
+    - cover.garage_garage_dado
+    - cover.garage_garage_babi
   soglia: 0.45
   ore_scarti: 48
   zona: "0.10,0.48 0.16,0.45 0.41,0.20 0.52,0.10 0.86,0.35 0.95,0.45 0.95,1.0 0.10,1.0"
@@ -28,6 +31,7 @@ schema:
   sensore_movimento: str
   stato_allarme: str
   sempre_aperta_con: ["str"]
+  garage: ["str"]
   soglia: float(0.1,0.95)
   ore_scarti: int(0,168)
   cancella_prima_di: str?

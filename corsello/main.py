@@ -28,6 +28,7 @@ MEDIA = Path(os.getenv("CORSELLO_MEDIA", "/media"))
 VIDEO, SCARTI, TMP = MEDIA / "garage", MEDIA / "garage_scarti", MEDIA / ".corsello"
 FOTO = VIDEO / "ultimo_corsello.jpg"
 CODA_FINALE = 5      # secondi ancora registrati dopo la fine del movimento
+DOPO_GARAGE = 40     # secondi guardati e registrati da quando si apre un garage
 MASSIMO = 180        # durata massima di un video
 SENZA_IMMAGINI = 12  # oltre questi secondi senza immagini il programma si dichiara non operativo
 MODELLO = os.getenv("CORSELLO_MODELLO", "/app/modello.onnx")
@@ -54,7 +55,7 @@ class Mqtt:
 
     def _connesso(self, c, *_):
         for chiave, nome, classe in (("operativo", "Operativo", "running"), ("persona", "Persona", "occupancy"),
-                                     ("auto", "Auto", "occupancy")):
+                                     ("auto", "Auto", "occupancy"), ("garage", "Garage in apertura", "garage_door")):
             conf = {"name": nome, "unique_id": f"corsello_{chiave}", "device_class": classe,
                     "default_entity_id": f"binary_sensor.corsello_{chiave}",
                     "state_topic": f"corsello/{chiave}", "device": self.DISP}
@@ -87,6 +88,9 @@ class Casa:
         self.inizio = 0.0
         self.fine = 0.0
         self.allarme = None
+        self.garage = {g: None for g in OPZIONI.get("garage", [])}
+        self.nomi = {}
+        self.aperture = deque()   # garage appena aperti, da registrare
         threading.Thread(target=lambda: asyncio.run(self._gira()), daemon=True, name="casa").start()
 
     def _cambia(self, ent, stato):
@@ -99,6 +103,10 @@ class Casa:
                 self.movimento.clear()
         elif ent == OPZIONI["stato_allarme"]:
             self.allarme = stato
+        elif ent in self.garage:
+            if self.garage[ent] == "closed" and stato in ("opening", "open"):
+                self.aperture.append((self.nomi.get(ent, ent), time.monotonic()))
+            self.garage[ent] = stato
 
     async def _gira(self):
         while True:
@@ -109,7 +117,7 @@ class Casa:
                     if json.loads(await ws.recv())["type"] != "auth_ok":
                         raise PermissionError("Home Assistant non accetta l'accesso")
                     await ws.send(json.dumps({"id": 1, "type": "subscribe_entities", "entity_ids": [
-                        OPZIONI["sensore_movimento"], OPZIONI["stato_allarme"]]}))
+                        OPZIONI["sensore_movimento"], OPZIONI["stato_allarme"], *self.garage]}))
                     async for m in ws:
                         m = json.loads(m)
                         if m["type"] == "result" and not m["success"]:
@@ -118,6 +126,7 @@ class Casa:
                             continue
                         self.collegata = True
                         for ent, s in m["event"].get("a", {}).items():
+                            self.nomi[ent] = s.get("a", {}).get("friendly_name", ent)
                             self._cambia(ent, s["s"])
                         for ent, s in m["event"].get("c", {}).items():
                             if "s" in s.get("+", {}):
@@ -144,7 +153,7 @@ class Corsello:
         # finche la diretta non e stata aperta davvero almeno una volta non e operativo
         self.guasto, self.auto_ferme = True, []
         self.armato_da = None
-        for k in ("persona", "auto"):
+        for k in ("persona", "auto", "garage"):
             self.mqtt.stato(k, "OFF")
         threading.Thread(target=self._sorveglia, daemon=True, name="sorveglia").start()
 
@@ -196,7 +205,7 @@ class Corsello:
     def gira(self):
         log.info("pronto")
         while True:
-            if self.casa.movimento.wait(1):
+            if self.casa.movimento.wait(0.2) or self.casa.aperture:
                 try:
                     self.evento()
                 except Exception:
@@ -206,11 +215,12 @@ class Corsello:
                     time.sleep(2)
                 finally:
                     self.flusso.guarda.clear()
-                    for k in ("persona", "auto"):
+                    for k in ("persona", "auto", "garage"):
                         self.mqtt.stato(k, "OFF")
 
     def evento(self):
         inizio = self.casa.inizio if time.monotonic() - self.casa.inizio < 5 else time.monotonic()
+        aperti, fino_a = [], 0.0
         nome = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".mp4"
         tmp = TMP / nome
         self.flusso.guarda.set()
@@ -221,9 +231,17 @@ class Corsello:
         ultima_img, ultimo_visto = time.monotonic(), 0.0
         while True:
             ora = time.monotonic()
+            while self.casa.aperture:
+                quale, quando = self.casa.aperture.popleft()
+                aperti.append(quale)
+                fino_a = quando + DOPO_GARAGE
+                self.mqtt.stato("garage", "ON")
+                self.mqtt.evento({"tipo": "garage", "nome": quale, "video": nome})
+                log.info("%s in apertura", quale)
             if ora - inizio > MASSIMO:
                 break
-            if not self.casa.movimento.is_set() and ora - max(self.casa.fine, ultimo_visto) > CODA_FINALE:
+            if (not self.casa.movimento.is_set() and ora > fino_a
+                    and ora - max(self.casa.fine, ultimo_visto) > CODA_FINALE):
                 if analizzate or ora - inizio > SENZA_IMMAGINI:
                     break
             registra = registra or self.flusso.registra(str(tmp))
@@ -244,7 +262,8 @@ class Corsello:
             if nuovi:
                 self._foto(img, nuovi)
             for tipo, punti, _ in nuovi:
-                ritardo = round(time.monotonic() - inizio, 1)
+                da = max(inizio, self.casa.inizio) if self.casa.movimento.is_set() else inizio
+                ritardo = round(time.monotonic() - da, 1)
                 self.mqtt.stato(tipo, "ON")
                 self.mqtt.stato("ritardo", str(ritardo))
                 self.mqtt.evento({"tipo": tipo, "punteggio": round(punti, 2), "ritardo": ritardo,
@@ -253,11 +272,11 @@ class Corsello:
             time.sleep(0.4 if giudice.visti else 0.1)
         if analizzate:
             self.auto_ferme = [b for g in ferme for b in g]
-        utile = bool(giudice.visti)
+        utile = bool(giudice.visti or aperti)
         tieni = utile or OPZIONI["ore_scarti"] > 0
         if self.flusso.ferma(tieni) and tmp.exists():
             os.replace(tmp, (VIDEO if utile else SCARTI) / nome)
-        log.info("evento finito: %s, %d immagini analizzate", ", ".join(sorted(giudice.visti)) or "scartato", analizzate)
+        log.info("evento finito: %s, %d immagini analizzate", ", ".join(sorted(giudice.visti) + aperti) or "scartato", analizzate)
 
     @staticmethod
     def _foto(img, trovati):
