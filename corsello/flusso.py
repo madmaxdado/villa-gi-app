@@ -36,15 +36,17 @@ class Registrazione:
         p.time_base, p.pts, p.dts, p.is_keyframe, p.stream = tb, pts - off, dts - off, chiave, s
         self.c.mux(p)
 
-    def chiudi(self, tieni=True):
+    def chiudi(self):
+        buona = False
         try:
             self.c.close()
+            buona = self.ultimo.get("video", 0) > 0
         finally:
-            if tieni and self.base is not None:
+            if buona:
                 os.replace(self.tmp, self.file)
             elif os.path.exists(self.tmp):
                 os.remove(self.tmp)
-        return tieni and self.base is not None
+        return buona
 
 
 class Flusso:
@@ -58,6 +60,8 @@ class Flusso:
         self.ultimo_dato = 0.0
         self.errore = None
         self.reg = None
+        self.parti = []            # registrazioni chiuse dall'ultima raccolta
+        self.sonda = 500000        # microsecondi per capire il formato della diretta
         self.coda = deque()
         self._dec, self._sv, self._sa = None, None, None
         threading.Thread(target=self._gira, daemon=True, name="flusso").start()
@@ -75,6 +79,7 @@ class Flusso:
                     self._leggi()
                 finally:   # i dati della diretta chiusa non sono piu' utilizzabili
                     with self.blocco:
+                        self._chiudi_parte()
                         self.coda.clear()
                         self._sv = self._sa = self._dec = None
                     self.ultimo_dato = 0.0
@@ -87,10 +92,13 @@ class Flusso:
 
     def _leggi(self):
         t0 = time.monotonic()
-        opz = {"rtsp_transport": "tcp", "fflags": "nobuffer", "analyzeduration": "500000", "probesize": "500000"}
+        opz = {"rtsp_transport": "tcp", "fflags": "nobuffer", "analyzeduration": str(self.sonda), "probesize": str(self.sonda * 4)}
         with av.open(self.url, options=opz, timeout=(12, 8)) as c:
             sv = c.streams.video[0]
             sa = c.streams.audio[0] if c.streams.audio else None
+            if not sv.codec_context.width or not sv.codec_context.extradata:
+                self.sonda = min(self.sonda * 2, 4000000)
+                raise ConnectionError("formato video non ancora noto, riprovo")
             with self.blocco:
                 self.coda.clear()
                 self._sv, self._sa, self._dec = sv, sa, None
@@ -108,8 +116,7 @@ class Flusso:
                 with self.blocco:
                     self.coda.append(v)
                     self._sfoltisci()
-                    if self.reg:
-                        self.reg.scrivi(*v[:6])
+                    self._scrivi(v)
                 if tipo == "video":
                     self._decodifica(v)
             else:
@@ -164,17 +171,43 @@ class Flusso:
             f, n = self.immagine, self.numero
         return f.to_ndarray(format="bgr24"), n
 
+    def _scrivi(self, v):
+        """Un errore di registrazione non deve mai fermare la diretta e il riconoscimento."""
+        if not self.reg:
+            return
+        try:
+            self.reg.scrivi(*v[:6])
+        except Exception as e:
+            log.warning("registrazione interrotta: %s", e)
+            self._chiudi_parte()
+
+    def _chiudi_parte(self):
+        r, self.reg = self.reg, None
+        if not r:
+            return
+        try:
+            if r.chiudi():
+                self.parti.append(r.file)
+        except Exception as e:
+            log.warning("video non salvato: %s", e)
+
     def registra(self, file):
+        """Avvia la registrazione se non e' gia' in corso."""
         with self.blocco:
             if self.reg or self._sv is None:
-                return False
+                return
             audio = self._sa if self._sa is not None and self._sa.codec_context.name == "aac" else None
-            self.reg = Registrazione(file, self._sv, audio)
-            for v in self.coda:
-                self.reg.scrivi(*v[:6])
-        return True
+            try:
+                self.reg = Registrazione(file, self._sv, audio)
+            except Exception as e:
+                log.warning("registrazione non avviata: %s", e)
+                return
+            for v in list(self.coda):
+                self._scrivi(v)
 
-    def ferma(self, tieni):
+    def ferma(self):
+        """Chiude e ritorna i file completi dell'evento (piu' d'uno se la diretta si e' interrotta)."""
         with self.blocco:
-            r, self.reg = self.reg, None
-        return r.chiudi(tieni) if r else False
+            self._chiudi_parte()
+            p, self.parti = self.parti, []
+        return p

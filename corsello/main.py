@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -32,6 +32,9 @@ DOPO_GARAGE = 40     # secondi guardati e registrati da quando si apre un garage
 MASSIMO = 180        # durata massima di un video
 SENZA_IMMAGINI = 12  # oltre questi secondi senza immagini il programma si dichiara non operativo
 MODELLO = os.getenv("CORSELLO_MODELLO", "/app/modello.onnx")
+
+
+NOME = re.compile(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)((?:_[a-z]+)*)\.mp4")
 
 
 class Mqtt:
@@ -146,7 +149,6 @@ class Corsello:
             d.mkdir(parents=True, exist_ok=True)
         for f in TMP.iterdir():
             f.unlink()
-        self._cancella_vecchi(OPZIONI.get("cancella_prima_di", ""))
         self.zona = leggi_zona(OPZIONI["zona"])
         self.vede = Rilevatore(MODELLO, OPZIONI["soglia"])
         self.mqtt, self.casa, self.flusso = Mqtt(), Casa(), Flusso(OPZIONI["flusso"])
@@ -156,19 +158,6 @@ class Corsello:
         for k in ("persona", "auto", "garage"):
             self.mqtt.stato(k, "OFF")
         threading.Thread(target=self._sorveglia, daemon=True, name="sorveglia").start()
-
-    @staticmethod
-    def _cancella_vecchi(limite):
-        """Una tantum: toglie i video del corsello piu' vecchi della data indicata (AAAA-MM-GG_HH-MM-SS)."""
-        if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", limite or ""):
-            return
-        n = 0
-        for f in VIDEO.glob("*.mp4"):     # solo questa cartella, non le sottocartelle
-            data = re.fullmatch(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)\.mp4", f.name)
-            if (data and data[1] < limite) or re.fullmatch(r"prova\d*\.mp4", f.name):
-                f.unlink()
-                n += 1
-        log.info("cancellati %d video precedenti a %s", n, limite)
 
     @property
     def armato(self):
@@ -201,6 +190,18 @@ class Corsello:
         for f in SCARTI.glob("*.mp4"):
             if f.stat().st_mtime < lim:
                 f.unlink()
+        # video del corsello: 3 giorni, di piu' se segnati come strani. Le sottocartelle non si toccano
+        n = 0
+        for f in VIDEO.glob("*.mp4"):
+            m = NOME.fullmatch(f.name)
+            if not m:
+                continue
+            giorni = OPZIONI["giorni_strani"] if "_strano" in m[2] else OPZIONI["giorni"]
+            if datetime.now() - datetime.strptime(m[1], "%Y-%m-%d_%H-%M-%S") > timedelta(days=giorni):
+                f.unlink()
+                n += 1
+        if n:
+            log.info("cancellati %d video scaduti", n)
 
     def gira(self):
         log.info("pronto")
@@ -211,7 +212,8 @@ class Corsello:
                 except Exception:
                     log.exception("errore durante l'evento")
                     self.guasto = True
-                    self.flusso.ferma(False)
+                    for f in self.flusso.ferma():
+                        os.remove(f)
                     time.sleep(2)
                 finally:
                     self.flusso.guarda.clear()
@@ -221,13 +223,12 @@ class Corsello:
     def evento(self):
         inizio = self.casa.inizio if time.monotonic() - self.casa.inizio < 5 else time.monotonic()
         aperti, fino_a = [], 0.0
-        nome = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".mp4"
-        tmp = TMP / nome
+        armato_prima = self.armato
         self.flusso.guarda.set()
         self.flusso.voluto.set()
         giudice = Giudice(self.zona, self.auto_ferme)
         ferme = deque(maxlen=5)
-        numero, registra, analizzate = self.flusso.numero, False, 0
+        numero, analizzate = self.flusso.numero, 0
         ultima_img, ultimo_visto = time.monotonic(), 0.0
         while True:
             ora = time.monotonic()
@@ -236,7 +237,7 @@ class Corsello:
                 aperti.append(quale)
                 fino_a = quando + DOPO_GARAGE
                 self.mqtt.stato("garage", "ON")
-                self.mqtt.evento({"tipo": "garage", "nome": quale, "video": nome})
+                self.mqtt.evento({"tipo": "garage", "nome": quale})
                 log.info("%s in apertura", quale)
             if ora - inizio > MASSIMO:
                 break
@@ -244,7 +245,7 @@ class Corsello:
                     and ora - max(self.casa.fine, ultimo_visto) > CODA_FINALE):
                 if analizzate or ora - inizio > SENZA_IMMAGINI:
                     break
-            registra = registra or self.flusso.registra(str(tmp))
+            self.flusso.registra(str(TMP / datetime.now().strftime("%Y-%m-%d_%H-%M-%S.mp4")))
             img, numero = self.flusso.prossima(numero, 0.5)
             if img is None:
                 if time.monotonic() - ultima_img > SENZA_IMMAGINI:
@@ -267,15 +268,23 @@ class Corsello:
                 self.mqtt.stato(tipo, "ON")
                 self.mqtt.stato("ritardo", str(ritardo))
                 self.mqtt.evento({"tipo": tipo, "punteggio": round(punti, 2), "ritardo": ritardo,
-                                  "video": nome, "foto": FOTO.name})
+                                  "foto": FOTO.name})
                 log.info("%s nel corsello (%.0f%%), %.1f s dopo il movimento", tipo, punti * 100, ritardo)
             time.sleep(0.4 if giudice.visti else 0.1)
         if analizzate:
             self.auto_ferme = [b for g in ferme for b in g]
         utile = bool(giudice.visti or aperti)
-        tieni = utile or OPZIONI["ore_scarti"] > 0
-        if self.flusso.ferma(tieni) and tmp.exists():
-            os.replace(tmp, (VIDEO if utile else SCARTI) / nome)
+        # strano: con l'allarme attivo dall'inizio alla fine. Se si spegne nel frattempo siete voi che rientrate
+        strano = utile and armato_prima and self.armato
+        cosa = [t for t in ("persona", "auto") if t in giudice.visti] + (["garage"] if aperti else [])
+        for f in map(Path, self.flusso.ferma()):
+            if not utile and not OPZIONI["ore_scarti"]:
+                f.unlink()
+                continue
+            finale = "_".join([f.stem, *cosa, *(["strano"] if strano else [])]) + ".mp4"
+            os.replace(f, (VIDEO if utile else SCARTI) / finale)
+            if utile:
+                self.mqtt.c.publish("corsello/video", json.dumps({"video": finale, "cosa": cosa, "strano": strano}), qos=1)
         log.info("evento finito: %s, %d immagini analizzate", ", ".join(sorted(giudice.visti) + aperti) or "scartato", analizzate)
 
     @staticmethod

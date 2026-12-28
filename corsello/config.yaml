@@ -1,5 +1,5 @@
 name: Corsello
-version: "0.2.0"
+version: "0.3.0"
 slug: corsello
 description: Riconosce persone e auto nel corsello guardando la diretta solo quando c'e' movimento
 arch:
@@ -25,6 +25,8 @@ options:
     - cover.garage_garage_babi
   soglia: 0.45
   ore_scarti: 48
+  giorni: 3
+  giorni_strani: 14
   zona: "0.10,0.48 0.16,0.45 0.41,0.20 0.52,0.10 0.86,0.35 0.95,0.45 0.95,1.0 0.10,1.0"
 schema:
   flusso: str
@@ -34,5 +36,6 @@ schema:
   garage: ["str"]
   soglia: float(0.1,0.95)
   ore_scarti: int(0,168)
-  cancella_prima_di: str?
+  giorni: int(1,60)
+  giorni_strani: int(1,60)
   zona: str
