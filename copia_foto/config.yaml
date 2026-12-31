@@ -1,0 +1,32 @@
+name: Copia foto
+version: "0.1.0"
+slug: copia_foto
+description: Ogni notte copia le foto nuove di Immich su un disco di rete, senza mai cancellare nulla
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+stdin: true
+homeassistant_api: true
+map:
+  - type: media
+    read_only: true
+  - type: share
+    read_only: false
+options:
+  ora: "02:15"
+  ora_avviso: "08:45"
+  notifica: ""
+  persone:
+    - cartella: admin
+      destinazione: /share/wd_foto
+  database_in: /share/wd_foto
+schema:
+  ora: "match(^([01][0-9]|2[0-3]):[0-5][0-9]$)"
+  ora_avviso: "match(^([01][0-9]|2[0-3]):[0-5][0-9]$)"
+  notifica: str?
+  persone:
+    - cartella: str
+      destinazione: "match(^/share/[^/]+.*$)"
+  database_in: str?
